@@ -181,10 +181,12 @@ let s = fs.readFileSync(FILE, "utf8");
 const ID = "[A-Za-z0-9_$]+";
 const reEsc = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, (c) => "\\" + c);
 
-// The fileOpener object: 1 = openContent's parameter list (forwarded as is), 2 = its connection
-// local. The list is captured whole: 2.1.325 went from 3 parameters to 2 and from
-// `Promise.resolve(void 0)` to `Promise.resolve()`, and only the [0] match is rewritten anyway.
-const openerM = s.match(new RegExp(`openContent:\\(((?:${ID},){0,3}${ID})\\)=>\\{let (${ID})=this\\.comms\\.connection\\.value;if\\(\\2\\)return \\2\\.openContent\\(\\1\\);return Promise\\.resolve\\((?:void 0)?\\)\\}\\};startNewConversationTab`));
+// The fileOpener object, found by the head of its openContent member only: `openContent:(<params>)=>
+// {let <x>=this.comms.connection.value;`. openDiff is inserted BEFORE that member, so nothing of
+// openContent's body or of the member after it is part of the anchor. Matching the whole body up to
+// `startNewConversationTab` broke on 2.1.336, which rewrote that body (titles, wraps, a confined
+// mode) and added members after it; the head has stayed the same since 2.1.169.
+const openerM = s.match(new RegExp(`(?<=[{,])openContent:\\((?:${ID},){0,3}${ID}\\)=>\\{let ${ID}=this\\.comms\\.connection\\.value;`));
 // Diff component: function NAME({original:_,modified:_,language:_="plaintext",filePath:_})
 // `language` is OPTIONAL: 2.1.319 dropped that prop (the component now derives the language
 // from filePath itself), and requiring it is what broke B2/B3/B4 there. Group 4 is then
@@ -213,9 +215,12 @@ const bodyM = diffFn ? s.match(new RegExp(`\\((?:${bodyCallee}),\\{original:(${I
 // handler untouched while the script reports success (the injected `typeof $openFn` cannot
 // throw, so nothing would even break). The handler sits ~2.1 KB into the component on
 // 2.1.318/319; the 10 KB window fails CLOSED (B3 not found, abort) if it ever moves further.
-const clickH = diffM ? s.slice(diffM.index, diffM.index + 10000).match(new RegExp(`(${ID})=\\(\\)=>\\{(${ID})\\(\\{original:(${ID}),modified:(${ID}),(?:language:(${ID}),)?filePath:(${ID})\\}\\)\\}`)) : null;
+// The modal call may carry more keys after filePath (2.1.336 added `isOpenCall:<flag>`); they are
+// captured with the whole argument object (group 7), which the fallback passes back unchanged.
+const clickH = diffM ? s.slice(diffM.index, diffM.index + 10000).match(new RegExp(`(${ID})=\\(\\)=>\\{(${ID})\\((\\{original:(${ID}),modified:(${ID}),(?:language:(${ID}),)?filePath:(${ID})(?:,${ID}:${ID})*\\})\\)\\}`)) : null;
 const clickVar = clickH ? clickH[1] : null;
 const modalFn  = clickH ? clickH[2] : null;
+const modalArg = clickH ? clickH[3] : null;
 
 // The connection's openDiff takes POSITIONAL arguments, and we need to pass a diffToken in
 // the right slot (see fix G, host side) — so the POSITIONS are discovered too, not assumed:
@@ -224,7 +229,8 @@ const modalFn  = clickH ? clickH[2] : null;
 // name, just one level up. If this shape ever changes we fall back to the plain 4-argument
 // call: fix B keeps working, only G's already-applied case goes back to the in-panel diff.
 // supportMultiEdits is optional: 2.1.328 dropped it from the request (and from the host helper).
-const clientM = s.match(new RegExp(`async openDiff\\(((?:${ID},){0,12}${ID})\\)\\{return\\(await this\\.sendRequest\\(\\{type:"open_diff",originalFilePath:(${ID}),newFilePath:(${ID}),edits:(${ID}),(?:supportMultiEdits:(${ID}),)?channelId:(${ID}),diffToken:(${ID})\\}`));
+// Keys after diffToken are not part of the anchor: 2.1.336 appended panelWidth, width, hasKeyboard.
+const clientM = s.match(new RegExp(`async openDiff\\(((?:${ID},){0,12}${ID})\\)\\{return\\(await this\\.sendRequest\\(\\{type:"open_diff",originalFilePath:(${ID}),newFilePath:(${ID}),edits:(${ID}),(?:supportMultiEdits:(${ID}),)?channelId:(${ID}),diffToken:(${ID})(?=[,}])`));
 const openDiffCall = (() => {
   if (!clientM) return null;
   const params = clientM[1].split(",");
@@ -235,7 +241,7 @@ const openDiffCall = (() => {
   const [iOrig, iNew, iEdits, iToken] = idx;
   args[iOrig] = "$a"; args[iNew] = "$a"; args[iEdits] = "$b";
   if (iMulti !== null) args[iMulti] = "!1";
-  args[iToken] = '"claude-ext-repatch:applied-edit/5"';
+  args[iToken] = '"claude-ext-repatch:applied-edit/6"';
   return `$c.openDiff(${args.join(",")})`;
 })();
 
@@ -247,7 +253,7 @@ const edits = [
   // reaches upstream as is, and a card click on an applied edit opens that fallback diff.
   openerM && { name: "B1 fileOpener +openDiff",
     from: openerM[0],
-    to:   openerM[0].replace(/\}\};startNewConversationTab$/, () => `},openDiff:($a,$b)=>{let $c=this.comms.connection.value;if($c)return ${openDiffCall || "$c.openDiff($a,$a,$b,!1)"};return Promise.reject(Error("no connection"))}};startNewConversationTab`) },
+    to:   `openDiff:($a,$b)=>{let $c=this.comms.connection.value;if($c)return ${openDiffCall || "$c.openDiff($a,$a,$b,!1)"};return Promise.reject(Error("no connection"))},${openerM[0]}` },
   diffM && { name: "B2 diff component +onOpenFile",
     from: diffM[0],
     to:   diffM[0].slice(0, -2) + ",onOpenFile:$openFn})" },
@@ -256,7 +262,7 @@ const edits = [
   // back to the original in-webview Monaco modal (modalFn) instead of doing nothing.
   clickH && { name: "B3 overlay -> onOpenFile + modal fallback",
     from: clickH[0],
-    to:   `${clickVar}=()=>{let $m=()=>${modalFn}({original:${clickH[3]},modified:${clickH[4]},${clickH[5] ? `language:${clickH[5]},` : ""}filePath:${clickH[6]}});if(typeof $openFn=="function"){let $r=$openFn();if($r&&$r.catch)$r.catch($m);else if(!$r)$m()}else $m()}` },
+    to:   `${clickVar}=()=>{let $m=()=>${modalFn}(${modalArg});if(typeof $openFn=="function"){let $r=$openFn();if($r&&$r.catch)$r.catch($m);else if(!$r)$m()}else $m()}` },
   // Edit body returns the openDiff promise from onOpenFile so the overlay can catch.
   // Anchor on `(<diffFn>,{...})` only — NOT the jsx helper before it. That helper used to
   // be `createElement(` (React classic runtime) and is now `b(` (automatic jsx runtime);
@@ -289,8 +295,8 @@ if (!clickVar) failures.push("diff click overlay handler not found (B3)");
 // The overlay must live in the diff component's scope, else the $openFn param B2 adds is
 // not visible where B3 reads it. Same destructured locals => same scope; if they ever
 // drift apart, abort rather than inject a ReferenceError.
-if (diffM && clickH && diffM.slice(2, 6).join() !== clickH.slice(3, 7).join()) {
-  failures.push(`overlay locals [${clickH.slice(3, 7)}] outside diff component [${diffM.slice(2, 6)}] (B3)`);
+if (diffM && clickH && diffM.slice(2, 6).join() !== clickH.slice(4, 8).join()) {
+  failures.push(`overlay locals [${clickH.slice(4, 8)}] outside diff component [${diffM.slice(2, 6)}] (B3)`);
 }
 if (bodyM && !s.includes("this.opener")) failures.push("this.opener not found (B4)");
 
@@ -318,19 +324,30 @@ if (!bcOk) {
 // so the path to show is already the first argument there. Both the component and its call
 // sites are found by source-level names (onAction, opener.open); the component name and the
 // path expressions are captured. Independent of B/C: a break here only loses the tooltip.
-const linkM = s.match(new RegExp(`function (${ID})\\(\\{onAction:(${ID}),className:(${ID}),style:(${ID}),children:(${ID})\\}\\)\\{return (${ID})\\("a",\\{href:"#",className:\\3,style:\\4,`));
-const linkSite = linkM ? new RegExp(`\\(${reEsc(linkM[1])},\\{onAction:\\(\\)=>this\\.opener\\.open\\(([A-Za-z0-9_$.]+)(?=[,)])`, "g") : null;
+// Since 2.1.336 the component has its own `tip` prop, rendered as `title` (plus a data-tip-on-keys
+// flag): then the component is left alone and only the call sites get `tip:<path>`. Each call site
+// carries the `claude-ext-repatch:hover-path` comment, the --if-needed marker in both modes.
+const linkHead = s.match(new RegExp(`function (${ID})\\(\\{onAction:${ID},className:${ID},style:${ID},([^{}()]*)\\}\\)\\{return ${ID}\\("a",\\{href:`));
+const linkTip = linkHead ? linkHead[2].match(new RegExp(`(?:^|,)tip:(${ID})(?:,|$)`)) : null;
+const tipNative = !!linkTip && s.slice(linkHead.index, linkHead.index + 600).includes(`title:${linkTip[1]},`);
+const linkM = tipNative ? null : s.match(new RegExp(`function (${ID})\\(\\{onAction:(${ID}),className:(${ID}),style:(${ID}),children:(${ID})\\}\\)\\{return (${ID})\\("a",\\{href:"#",className:\\3,style:\\4,`));
+const linkFn = tipNative ? linkHead[1] : linkM ? linkM[1] : null;
+const linkSite = linkFn ? new RegExp(`\\(${reEsc(linkFn)},\\{onAction:\\(\\)=>this\\.opener\\.open\\(([A-Za-z0-9_$.]+)(?=[,)])`, "g") : null;
 const linkSites = linkSite ? work.match(linkSite) || [] : [];
+const H_MARK = "/*claude-ext-repatch:hover-path*/";
 let hNote;
-if (!linkM || linkSites.length === 0) {
-  hNote = `H SKIPPED — ${!linkM ? "file-name link component" : "its opener.open call sites"} not found (full-path tooltip)`;
-} else if (work.split(linkM[0]).length - 1 !== 1) {
+if (!linkFn || linkSites.length === 0) {
+  hNote = `H SKIPPED — ${!linkFn ? "file-name link component" : "its opener.open call sites"} not found (full-path tooltip)`;
+} else if (!tipNative && work.split(linkM[0]).length - 1 !== 1) {
   hNote = `H SKIPPED — link component anchor x${work.split(linkM[0]).length - 1} (full-path tooltip)`;
 } else {
-  const [whole, fn, onA, cls, sty, kids, jsx] = linkM;
-  work = work.replace(whole, () => `function ${fn}({onAction:${onA},className:${cls},style:${sty},children:${kids},title:$hoverPath}){return ${jsx}("a",{href:"#",className:${cls},style:${sty},title:$hoverPath,`);
-  work = work.replace(linkSite, (_, p) => `(${fn},{title:${p},onAction:()=>this.opener.open(${p}`);
-  hNote = `H full-path tooltip [link=${fn}, ${linkSites.length} call sites]`;
+  if (!tipNative) {
+    const [whole, fn, onA, cls, sty, kids, jsx] = linkM;
+    work = work.replace(whole, () => `function ${fn}({onAction:${onA},className:${cls},style:${sty},children:${kids},title:$hoverPath}){return ${jsx}("a",{href:"#",className:${cls},style:${sty},title:$hoverPath,`);
+  }
+  const key = tipNative ? "tip" : "title";
+  work = work.replace(linkSite, (_, p) => `(${linkFn},{${key}:${p}${H_MARK},onAction:()=>this.opener.open(${p}`);
+  hNote = `H full-path tooltip [link=${linkFn}${tipNative ? " (native tip)" : ""}, ${linkSites.length} call sites]`;
 }
 
 if (!bcOk && hNote.startsWith("H SKIPPED")) {
@@ -467,16 +484,33 @@ const n = from === null ? 0 : s.split(from).length - 1;
 // the next one. When nothing is certain the file opens without a jump, as upstream does.
 // Every minified local is a capture group: 1=location, 2=document, 3=editor, 4=index,
 // 5/6=positions, 7=range, 8=the vscode namespace.
-const e = s.match(new RegExp(
+const eOld = s.match(new RegExp(
   `if\\((${ID})\\?\\.searchText\\)\\{let (${ID})=(${ID})\\.document,(${ID})=\\2\\.getText\\(\\)\\.indexOf\\(\\1\\.searchText\\);`
   + `if\\(\\4!==-1\\)\\{let (${ID})=\\2\\.positionAt\\(\\4\\),(${ID})=\\2\\.positionAt\\(\\4\\+\\1\\.searchText\\.length\\),`
   + `(${ID})=new (${ID})\\.Range\\(\\5,\\6\\);\\3\\.revealRange\\(\\7,\\8\\.TextEditorRevealType\\.InCenter\\),`
   + `\\3\\.selection=new \\8\\.Selection\\(\\5,\\6\\)\\}\\}`));
-const eFrom = e ? e[0] : null;
+// 2.1.336 converts searchText to the document's line endings before the indexOf:
+// `let D=ED.document,T=D.getText(),EOL=D.eol===NS.EndOfLine.CRLF?"\r\n":"\n",N=NORM(L.searchText,EOL),
+// I=T.indexOf(N);if(I!==-1){...}`. Our candidates then go through the same NORM function, so a card
+// still lands on a CRLF file. 1=location, 2=document, 3=editor, 4=text, 5=eol, 6=ns, 7=needle,
+// 8=normaliser, 9=index, 10/11=positions, 12=range.
+const eNew = eOld ? null : s.match(new RegExp(
+  `if\\((${ID})\\?\\.searchText\\)\\{let (${ID})=(${ID})\\.document,(${ID})=\\2\\.getText\\(\\),`
+  + `(${ID})=\\2\\.eol===(${ID})\\.EndOfLine\\.CRLF\\?\`[^\`]*\`:\`[^\`]*\`,(${ID})=(${ID})\\(\\1\\.searchText,\\5\\),(${ID})=\\4\\.indexOf\\(\\7\\);`
+  + `if\\(\\9!==-1\\)\\{let (${ID})=\\2\\.positionAt\\(\\9\\),(${ID})=\\2\\.positionAt\\(\\9\\+\\7\\.length\\),`
+  + `(${ID})=new \\6\\.Range\\(\\10,\\11\\);\\3\\.revealRange\\(\\12,\\6\\.TextEditorRevealType\\.InCenter\\),`
+  + `\\3\\.selection=new \\6\\.Selection\\(\\10,\\11\\)\\}\\}`));
+const e = eOld
+  ? { whole: eOld[0], loc: eOld[1], ed: eOld[3], ns: eOld[8], norm: null }
+  : eNew ? { whole: eNew[0], loc: eNew[1], ed: eNew[3], ns: eNew[6], norm: eNew[8] } : null;
+const eFrom = e ? e.whole : null;
 const eTo = e === null ? null : (() => {
-  const [, loc, , ed, , , , , ns] = e;
+  const { loc, ed, ns, norm } = e;
+  const cands = norm
+    ? `[${loc}.searchText,${loc}.searchTextAlt].map(($s)=>typeof $s=="string"?${norm}($s,$doc.eol===${ns}.EndOfLine.CRLF?"\\r\\n":"\\n"):$s)`
+    : `[${loc}.searchText,${loc}.searchTextAlt]`;
   return `if(${loc}?.searchText){let $ed=${ed},$doc=$ed.document,$txt=$doc.getText(),$at=-1,$len=0;`
-    + `for(let $s of [${loc}.searchText,${loc}.searchTextAlt]){if(typeof $s!="string"||$s.length===0)continue;`
+    + `for(let $s of ${cands}){if(typeof $s!="string"||$s.length===0)continue;`
     + `let $i=$txt.indexOf($s);if($i!==-1){$at=$i,$len=$s.length;break}}`
     + `if($at===-1)for(let $s of [${loc}.searchText,${loc}.searchTextAlt]){if(typeof $s!="string")continue;`
     + `let $c=[];for(let $l of $s.split("\\n")){let $t=$l.trim();if($t.length>=8&&!$c.includes($t))$c.push($t)}`
@@ -504,66 +538,92 @@ const eN = eFrom === null ? 0 : s.split(eFrom).length - 1;
 // are never diverted. 2.1.325 gave the token a meaning upstream (with one set, a miss opens an
 // "(edited text only)" diff instead of throwing), so G clears its own marker after its block.
 //
-// The anchor is the diff helper from its signature through the apply call. Every name in it
-// is minified — the 12 parameters included — so all of them are capture groups. Matching
-// the whole prologue VERBATIM broke on 2.1.318, which only reshuffled it (title split into
-// its own local, a new "file not read" branch), so the prologue is now a lazy span checked
-// piece by piece below: what G needs from it is found by its source-level literals ("diff
-// from", .Uri.file, .getText(), "leftTempFileProvider.createFile"), not by its layout.
-// 1=fn, 2..13=params (output, leftProvider, rightProvider, originalFilePath, newFilePath,
-// edits, then — before 2.1.328 — supportMultiEdits, acceptEvent, abortSignal, panelRegistry,
-// channelId, diffToken; 2.1.328 dropped supportMultiEdits, so there are 11 and 13 is unset).
-// Only 2..7 are read by position. The diffToken is NOT taken as "the last parameter": it is
-// read from upstream's own `registry?.register(channel??"",uri.toString(),handlers,TOKEN)`.
-// 14=the prologue, 15=the statement that applies the edits (G is injected right before it),
-// 16=applied content, then the apply function and the left content: 17/18 in the old shape
-// `let S=apply(base,edits),`, 19/20 in the 2.1.325 one `let S,b=o,C;try{S=apply(base,edits)}`,
-// where upstream catches the miss itself and falls back to a diff of the edited text only.
+// The anchor is the diff helper from its signature through the apply call. Every name in it is
+// minified, the parameters included. The helper is found by its CALL SITE, the one call that
+// passes `(this.output,this.leftTempFileProvider,this.rightTempFileProvider,`, which also proves
+// that its first three parameters are output / left provider / right provider. Its parameter list
+// is then PARSED, not matched against a fixed count: it went 12 -> 11 (2.1.328) -> 22 with default
+// values such as `g=!0` and `w=()=>!0` (2.1.336). Only the first six are read by position (output,
+// leftProvider, rightProvider, originalFilePath, newFilePath, edits). The diffToken is NOT taken by
+// position: it is read from upstream's own `registry?.register(channel??"",uri.toString(),handlers,
+// TOKEN)` further down, and must be a parameter. Matching the prologue VERBATIM broke on 2.1.318,
+// which only reshuffled it, so what G needs from the prologue is found by its source-level
+// literals ("diff from", .Uri.file, .getText(), "leftTempFileProvider.createFile").
+// The tail is the statement that applies the edits (G is injected right before it). Three shapes:
+// `let S=apply(base,edits),` (old), `let S,b=o,C;try{S=apply(base,edits)}` (2.1.325, upstream then
+// catches the miss itself and falls back to a diff of the edited text only), and
+// `let S,b=R;try{if(S=notRead&&x?joinNew(edits):apply(base,edits),...` (2.1.336).
 // The token is the contract between B1 (webview) and G (host), so it carries a REVISION:
 // bump it on every change to either side's logic. It is also what --if-needed greps for, so
 // bumping it is what makes an install patched by an older revision of this script look
 // unpatched and get redone. Without that, a changed injection silently never reaches a
 // machine that only ever runs --if-needed from its login hook.
-const MARK = "claude-ext-repatch:applied-edit/5";
+const MARK = "claude-ext-repatch:applied-edit/6";
 const reEsc = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, (c) => "\\" + c);
-const g = s.match(new RegExp(
-  `async function (${ID})\\(${Array.from({ length: 11 }, () => `(${ID})`).join(",")}(?:,(${ID}))?\\)\\{`
-  + `((?:(?!async function )[\\s\\S]){0,2500}?)`
-  + `(let (${ID})(?:=(${ID})\\((${ID}),\\7\\),|,[^;{}]*;try\\{\\16=(${ID})\\((${ID}),\\7\\)\\}))`));
-const gApply = g ? (g[17] ?? g[19]) : null;
-const gLc = g ? (g[18] ?? g[20]) : null;
+const g = (() => {
+  const callers = new Set([...s.matchAll(new RegExp(`(?<![A-Za-z0-9_$])(${ID})\\(this\\.output,this\\.leftTempFileProvider,this\\.rightTempFileProvider,`, "g"))].map((m) => m[1]));
+  if (callers.size !== 1) return null;
+  const fn = [...callers][0];
+  const headStr = `async function ${fn}(`;
+  const head = s.indexOf(headStr);
+  if (head === -1 || s.indexOf(headStr, head + 1) !== -1) return null;
+  // Scan to the parenthesis closing the parameter list (defaults such as `()=>!0` nest some), and
+  // split it on its top-level commas; a parameter's name is what precedes its `=`.
+  let i = head + headStr.length, depth = 0, cur = "";
+  const raw = [];
+  for (; i < s.length && i < head + 2000; i++) {
+    const c = s[i];
+    if (c === "(" || c === "[" || c === "{") depth++;
+    else if (c === ")" && depth === 0) break;
+    else if (c === ")" || c === "]" || c === "}") depth--;
+    if (c === "," && depth === 0) { raw.push(cur); cur = ""; } else cur += c;
+  }
+  raw.push(cur);
+  if (s[i] !== ")" || s[i + 1] !== "{") return null;
+  const params = raw.map((p) => p.split("=")[0]);
+  if (params.length < 6 || !params.every((p) => new RegExp(`^${ID}$`).test(p))) return null;
+  const bodyStart = i + 2;
+  const win = s.slice(bodyStart, bodyStart + 6000).split("async function ")[0];
+  const E = reEsc(params[5]);
+  const t = win.match(new RegExp(`let (${ID})(?:=|,[^;{}]*;try\\{(?:if\\()?\\1=(?:${ID}&&${ID}\\?${ID}\\(${E}\\):)?)(${ID})\\((${ID}),${E}\\)`));
+  if (!t) return null;
+  return {
+    fn, params, index: head,
+    out: params[0], lprov: params[1], opath: params[3], edits: params[5],
+    pro: win.slice(0, t.index), tail: t[0], apply: t[2], lc: t[3],
+    whole: s.slice(head, bodyStart + t.index + t[0].length),
+  };
+})();
+const gApply = g ? g.apply : null;
+const gLc = g ? g.lc : null;
 // Each piece G relies on must be found in the prologue, tied to the captured parameters:
 // the title passed to the "diff from" log, the vscode namespace from Uri.file(originalPath),
 // the left content being the open document's text, the left provider's createFile fallback.
 // 2.1.318 added a "file not read" flag: the left content is then NOT the file but the
 // old_strings joined — reverting an edit against that would diff a file that never existed,
 // so when that flag exists G stays out of the way while it is set.
-const gPro = g ? g[14] : "";
-const gTitle = g ? gPro.match(new RegExp(`${reEsc(g[2])}\\.info\\("diff from",${reEsc(g[5])},"to",${reEsc(g[6])},"as",(${ID})\\)`)) : null;
-const gNs = g ? gPro.match(new RegExp(`(${ID})\\.Uri\\.file\\(${reEsc(g[5])}\\)`)) : null;
+const gPro = g ? g.pro : "";
+// The title is the last argument of the "diff from" log. Its path arguments are the raw parameters
+// up to 2.1.328 and normalised locals since 2.1.336, so they are not tied to the parameters.
+const gTitle = g ? gPro.match(new RegExp(`${reEsc(g.out)}\\.info\\("diff from",${ID},"to",${ID},"as",(${ID})\\)`)) : null;
+const gNs = g ? gPro.match(new RegExp(`(${ID})\\.Uri\\.file\\(${reEsc(g.opath)}\\)`)) : null;
 const gNotRead = g ? gPro.match(new RegExp(`if\\((${ID})\\)throw ${reEsc(gLc)}=`)) : null;
 // The node fs module, taken from upstream's own dirty-document branch (`b=fs.readFileSync(path,
 // "utf8")`). Optional: without it G falls back to the document text, i.e. to its old behaviour.
-const gFs = g ? gPro.match(new RegExp(`(${ID})\\.readFileSync\\(${reEsc(g[5])},"utf8"\\)`)) : null;
-// The call site proves the first three arguments really are output/left/right provider,
-// hence that the positional reading of the other nine holds. If the shapes ever disagree,
-// skip G rather than inject code reading the wrong parameters.
-const gTail = g ? g[15] : null;
+const gFs = g ? gPro.match(new RegExp(`(${ID})\\.readFileSync\\(${reEsc(g.opath)},"utf8"\\)`)) : null;
+const gTail = g ? g.tail : null;
 // The diffToken, from the registry call further down the same function. All three names must
 // be parameters of the helper, and distinct, or the reading is wrong and G stays off.
-const gParams = g ? g.slice(2, 14).filter((p) => p !== undefined) : [];
-const gReg = g ? s.slice(g.index + g[0].length, g.index + g[0].length + 8000)
+const gReg = g ? s.slice(g.index + g.whole.length, g.index + g.whole.length + 8000)
   .match(new RegExp(`(${ID})\\?\\.register\\((${ID})\\?\\?"",${ID}\\.toString\\(\\),${ID},(${ID})\\);`)) : null;
-const gTok = gReg && new Set(gReg.slice(1, 4)).size === 3 && gReg.slice(1, 4).every((p) => gParams.includes(p)) ? gReg[3] : null;
+const gTok = gReg && new Set(gReg.slice(1, 4)).size === 3 && gReg.slice(1, 4).every((p) => g.params.includes(p)) ? gReg[3] : null;
 const gOk = !!g && !!gTitle && !!gNs && !!gTok
-  && s.includes(`${g[1]}(this.output,this.leftTempFileProvider,this.rightTempFileProvider,`)
   && new RegExp(`${reEsc(gLc)}=${ID}\\.getText\\(\\)`).test(gPro)
-  && gPro.includes(`${g[2]}.info("leftTempFileProvider.createFile",${g[5]}`)
-  && gPro.includes(`${g[3]}.createFile(${g[5]},`)
-  && g[0].endsWith(gTail);
-const gFrom = gOk ? g[0] : null;
+  && gPro.includes(`${g.out}.info("leftTempFileProvider.createFile",`)
+  && gPro.includes(`${g.lprov}.createFile(${g.opath},`);
+const gFrom = gOk ? g.whole : null;
 const gTo = gFrom === null ? null : (() => {
-  const [, , , lprov, , opath, , edits] = g;
+  const { lprov, opath, edits } = g;
   const tok = gTok;
   const title = gTitle[1], ns = gNs[1];
   // Everything below works on $L, the file AS IT IS ON DISK, not on upstream's left content.
@@ -647,9 +707,9 @@ let work = s;
 const applied = [];
 if (n === 1) { work = work.replace(from, () => to); applied.push(`D new-file view [fileName=${dName}]`); }
 else { console.log(`  HOST: D SKIPPED — anchor x${n} (new-file view highlighting)`); }
-if (eN === 1) { work = work.replace(eFrom, () => eTo); applied.push(`E openFile jump [loc=${e[1]}, ns=${e[8]}]`); }
+if (eN === 1) { work = work.replace(eFrom, () => eTo); applied.push(`E openFile jump [loc=${e.loc}, ns=${e.ns}${e.norm ? `, eol=${e.norm}` : ""}]`); }
 else { console.log(`  HOST: E SKIPPED — anchor x${eN} (openFile jump-to-edit)`); }
-if (gN === 1) { work = work.replace(gFrom, () => gTo); applied.push(`G applied-edit diff [fn=${g[1]}, apply=${gApply}, token=${gTok}${gNotRead ? `, notRead=${gNotRead[1]}` : ""}${gFs ? `, fs=${gFs[1]}` : ", NO fs: base = document text, may be stale"}]`); }
+if (gN === 1) { work = work.replace(gFrom, () => gTo); applied.push(`G applied-edit diff [fn=${g.fn}/${g.params.length}, apply=${gApply}, token=${gTok}${gNotRead ? `, notRead=${gNotRead[1]}` : ""}${gFs ? `, fs=${gFs[1]}` : ", NO fs: base = document text, may be stale"}]`); }
 else { console.log(`  HOST: G SKIPPED — anchor x${gN} (native diff of an already-applied edit)`); }
 
 fs.writeFileSync(FILE, work);
@@ -730,12 +790,12 @@ for d in "${dirs[@]}"; do
   # so it stays valid across builds (the old host marker embedded the local `n`).
   if [ "${1:-}" = "--if-needed" ]; then
     if grep -qF 'openDiff:($a,$b)=>' "$js" 2>/dev/null \
-       && grep -qF ',title:$hoverPath}' "$js" 2>/dev/null \
+       && grep -qF 'claude-ext-repatch:hover-path' "$js" 2>/dev/null \
        && grep -qF 'write-preview-scroll' "$css" 2>/dev/null \
        && grep -qF 'expanded-message-unstick' "$css" 2>/dev/null \
        && { [ ! -f "$host" ] || grep -qF '$z=$q.lastIndexOf(".")' "$host" 2>/dev/null; } \
        && { [ ! -f "$host" ] || grep -qF 'if($n===1){$at=$doc.offsetAt(new' "$host" 2>/dev/null; } \
-       && { [ ! -f "$host" ] || grep -qF 'claude-ext-repatch:applied-edit/5' "$host" 2>/dev/null; }; then
+       && { [ ! -f "$host" ] || grep -qF 'claude-ext-repatch:applied-edit/6' "$host" 2>/dev/null; }; then
       continue  # not `exit`: the other kept build may still need patching
     fi
   fi
