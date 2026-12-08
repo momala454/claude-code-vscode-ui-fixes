@@ -55,8 +55,10 @@
 #           diff. For a card click the diff that matters is "file before the edit" vs "file
 #           as it is now", so reconstruct the before-content by applying the edit REVERSED
 #           and diff that against the real file. Opt-in via a marker diffToken sent by B1,
-#           so the CLI's own open_diff is never diverted; G clears that marker before upstream
-#           runs, because since 2.1.325 a set token changes how upstream handles a miss.
+#           so the CLI's own open_diff is never diverted. A PENDING edit gets "current vs
+#           proposed" the same way; anything else is rejected (in-panel fallback) and a marked
+#           request never reaches upstream's approval flow, which since 2.1.336 can open
+#           nothing and wait forever ("noTab" when the Claude panel has no room beside it).
 #   H (JS)  A card only shows the file's basename, so a same-named file elsewhere (a plan in
 #           the /tmp scratchpad vs the repo) can't be told apart before clicking. Hovering the
 #           name now shows the full path (native title tooltip on the shared file-name link).
@@ -241,15 +243,15 @@ const openDiffCall = (() => {
   const [iOrig, iNew, iEdits, iToken] = idx;
   args[iOrig] = "$a"; args[iNew] = "$a"; args[iEdits] = "$b";
   if (iMulti !== null) args[iMulti] = "!1";
-  args[iToken] = '"claude-ext-repatch:applied-edit/6"';
+  args[iToken] = '"claude-ext-repatch:applied-edit/7"';
   return `$c.openDiff(${args.join(",")})`;
 })();
 
 const edits = [
   // The marker goes in the diffToken slot, so that host fix G recognises a click coming from a
-  // card and shows the before/after diff of an already-applied edit. G then clears it before
-  // handing over, because upstream is no longer indifferent to a token: since 2.1.325 a set
-  // diffToken switches on its "(edited text only)" fallback (see G). Without G the marker
+  // card and answers it entirely itself (before/after of an applied edit, current/proposed of a
+  // pending one, else a rejection), because upstream is no longer indifferent to a token: since
+  // 2.1.325 a set diffToken switches on its "(edited text only)" fallback (see G). Without G the marker
   // reaches upstream as is, and a card click on an applied edit opens that fallback diff.
   openerM && { name: "B1 fileOpener +openDiff",
     from: openerM[0],
@@ -536,7 +538,10 @@ const eN = eFrom === null ? 0 : s.split(eFrom).length - 1;
 // one). Then diff it against the REAL file, so the right-hand side has the file's own line
 // numbers. Strictly opt-in on the marker diffToken B1 sends: the CLI's own open_diff calls
 // are never diverted. 2.1.325 gave the token a meaning upstream (with one set, a miss opens an
-// "(edited text only)" diff instead of throwing), so G clears its own marker after its block.
+// "(edited text only)" diff instead of throwing), and 2.1.336 made its approval flow able to open
+// nothing and wait forever, so a marked request NEVER reaches upstream: G either shows a diff
+// itself (applied: before ↔ current; pending: current ↔ proposed) or throws, which makes the
+// card fall back to the in-panel diff.
 //
 // The anchor is the diff helper from its signature through the apply call. Every name in it is
 // minified, the parameters included. The helper is found by its CALL SITE, the one call that
@@ -558,7 +563,7 @@ const eN = eFrom === null ? 0 : s.split(eFrom).length - 1;
 // bumping it is what makes an install patched by an older revision of this script look
 // unpatched and get redone. Without that, a changed injection silently never reaches a
 // machine that only ever runs --if-needed from its login hook.
-const MARK = "claude-ext-repatch:applied-edit/6";
+const MARK = "claude-ext-repatch:applied-edit/7";
 const reEsc = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, (c) => "\\" + c);
 const g = (() => {
   const callers = new Set([...s.matchAll(new RegExp(`(?<![A-Za-z0-9_$])(${ID})\\(this\\.output,this\\.leftTempFileProvider,this\\.rightTempFileProvider,`, "g"))].map((m) => m[1]));
@@ -657,7 +662,17 @@ const gTo = gFrom === null ? null : (() => {
   // every occurrence WAS edited: there is nothing to disambiguate, reverting them all
   // rebuilds the before-state exactly, and requiring one occurrence would just cost those
   // cards their diff.
-  const inj = `if(${tok}===${JSON.stringify(MARK)}${gNotRead ? `&&!${gNotRead[1]}` : ""}){`
+  // Put the cursor on the first line where `a` and `b` differ, in the editor showing `uri` (the
+  // modified side of the diff, which is the active editor once vscode.diff has resolved).
+  // Compare the Uris, not the raw paths: on Windows fsPath comes back with backslashes and its
+  // own drive-letter casing, so a string compare against the path the card sent never matches
+  // and the reveal silently never happens. Uri.file() normalises both sides.
+  const reveal = (a, b, uri) => `try{let $k=0;while($k<${a}.length&&$k<${b}.length&&${a}.charCodeAt($k)===${b}.charCodeAt($k))$k++;`
+    + `let $ln=${b}.slice(0,$k).split("\\n").length-1,$te=${ns}.window.activeTextEditor;`
+    + `if($te&&$te.document.uri.toString()===${uri}.toString()){let $pp=new ${ns}.Position($ln,0),$rr=new ${ns}.Range($pp,$pp);`
+    + `$te.revealRange($rr,${ns}.TextEditorRevealType.InCenter),$te.selection=new ${ns}.Selection($pp,$pp)}}catch{}`;
+  const inj = `if(${tok}===${JSON.stringify(MARK)}){`
+    + (gNotRead ? `if(!${gNotRead[1]}){` : "{")
     + base
     + `let $ap=${edits}.length>0;`
     + `for(let $x of ${edits}){let $o=$x.oldString,$nw=$x.newString;`
@@ -674,21 +689,34 @@ const gTo = gFrom === null ? null : (() => {
     + `if($b!==null&&$b!==${lcontent}){let $ok=!1;try{$ok=${gApply}($b,${edits})===${lcontent}}catch{}`
     + `if($ok){let $lu=${lprov}.createFile(${opath},$b).uri,$ru=${ns}.Uri.file(${opath});`
     + `await ${ns}.commands.executeCommand("vscode.diff",$lu,$ru,${title}+" (before ↔ current)",{preview:!1});`
-    + `try{let $k=0;while($k<$b.length&&$k<${lcontent}.length&&$b.charCodeAt($k)===${lcontent}.charCodeAt($k))$k++;`
-    + `let $ln=${lcontent}.slice(0,$k).split("\\n").length-1,$te=${ns}.window.activeTextEditor;`
-    // Compare the Uris, not the raw paths: on Windows fsPath comes back with backslashes and
-    // its own drive-letter casing, so a string compare against the path the card sent never
-    // matches and the reveal silently never happens. Uri.file() normalises both sides.
-    + `if($te&&$te.document.uri.toString()===$ru.toString()){let $pp=new ${ns}.Position($ln,0),$rr=new ${ns}.Range($pp,$pp);`
-    + `$te.revealRange($rr,${ns}.TextEditorRevealType.InCenter),$te.selection=new ${ns}.Selection($pp,$pp)}}catch{}`
-    + `return}}}}`
-    // From here on upstream takes over, and it must see the call exactly as it was before B1
-    // added a token: since 2.1.325 a set diffToken turns its "String not found" failure into
-    // a native "(edited text only)" diff with Accept/Reject buttons that do nothing for a card
-    // click, and the promise never rejects, so B3's in-panel fallback never shows. Clearing
-    // OUR token (never the CLI's) restores the old outcome: a pending edit gets upstream's
-    // diff, an edit G declined rejects and the card falls back to the in-panel diff.
-    + `if(${tok}===${JSON.stringify(MARK)})${tok}=void 0;`;
+    + reveal("$b", lcontent, "$ru")
+    + `return}}}`
+    // PENDING edit (typically one still waiting for approval): every edit's old_string still has
+    // an occurrence of its own in the file, one not covered by an occurrence of its new_string
+    // (an applied edit whose new_string contains old_string must not pass for pending, or the
+    // forward apply below would show a double-applied file). Then show "current ↔ proposed":
+    // left = the real file, right = a read-only temp doc holding upstream's own forward apply.
+    // This used to be left to upstream, but since 2.1.336 upstream first asks where a tab could
+    // go and, when the Claude panel has no room beside it ("noTab"), opens nothing at all and
+    // waits for an approval that a card click never gives: the click did nothing, and the
+    // promise never settled, so B3's in-panel fallback never showed either.
+    + `let $pd=${edits}.length>0;`
+    + `for(let $x of ${edits}){let $o=$x.oldString,$nw=$x.newString;`
+    + `if(typeof $o!="string"||typeof $nw!="string"||$o===""){$pd=!1;break}`
+    + `let $i=-1,$own=!1;while(($i=${lcontent}.indexOf($o,$i+1))!==-1){let $cv=!1;`
+    + `if($nw!==""){let $j=-1;while(($j=${lcontent}.indexOf($nw,$j+1))!==-1)if($i>=$j&&$i+$o.length<=$j+$nw.length){$cv=!0;break}}`
+    + `if(!$cv){$own=!0;break}}`
+    + `if(!$own){$pd=!1;break}}`
+    + `if($pd){let $fw=null;try{$fw=${gApply}(${lcontent},${edits})}catch{}`
+    + `if($fw!==null&&$fw!==${lcontent}){let $lu=${ns}.Uri.file(${opath}),$pu=${lprov}.createFile(${opath},$fw).uri;`
+    + `await ${ns}.commands.executeCommand("vscode.diff",$lu,$pu,${title}+" (current ↔ proposed)",{preview:!1});`
+    + reveal(lcontent, "$fw", "$pu")
+    + `return}}}`
+    // Anything else (ambiguous edit, file not read, apply failure) is REFUSED here rather than
+    // handed to upstream: upstream's path is the approval flow (accept/reject, save watching,
+    // "noTab" waits), meaningless for a card click and able to hang forever. The rejection makes
+    // the webview fall back to the in-panel diff (B3).
+    + `throw Error("claude-ext-repatch: no native diff for this card")}`;
   return gFrom.slice(0, gFrom.length - gTail.length) + inj + gTail;
 })();
 const gN = gFrom === null ? 0 : s.split(gFrom).length - 1;
@@ -795,7 +823,7 @@ for d in "${dirs[@]}"; do
        && grep -qF 'expanded-message-unstick' "$css" 2>/dev/null \
        && { [ ! -f "$host" ] || grep -qF '$z=$q.lastIndexOf(".")' "$host" 2>/dev/null; } \
        && { [ ! -f "$host" ] || grep -qF 'if($n===1){$at=$doc.offsetAt(new' "$host" 2>/dev/null; } \
-       && { [ ! -f "$host" ] || grep -qF 'claude-ext-repatch:applied-edit/6' "$host" 2>/dev/null; }; then
+       && { [ ! -f "$host" ] || grep -qF 'claude-ext-repatch:applied-edit/7' "$host" 2>/dev/null; }; then
       continue  # not `exit`: the other kept build may still need patching
     fi
   fi
