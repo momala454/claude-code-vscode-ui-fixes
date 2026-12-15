@@ -243,7 +243,7 @@ const openDiffCall = (() => {
   const [iOrig, iNew, iEdits, iToken] = idx;
   args[iOrig] = "$a"; args[iNew] = "$a"; args[iEdits] = "$b";
   if (iMulti !== null) args[iMulti] = "!1";
-  args[iToken] = '"claude-ext-repatch:applied-edit/7"';
+  args[iToken] = '"claude-ext-repatch:applied-edit/8"';
   return `$c.openDiff(${args.join(",")})`;
 })();
 
@@ -563,7 +563,7 @@ const eN = eFrom === null ? 0 : s.split(eFrom).length - 1;
 // bumping it is what makes an install patched by an older revision of this script look
 // unpatched and get redone. Without that, a changed injection silently never reaches a
 // machine that only ever runs --if-needed from its login hook.
-const MARK = "claude-ext-repatch:applied-edit/7";
+const MARK = "claude-ext-repatch:applied-edit/8";
 const reEsc = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, (c) => "\\" + c);
 const g = (() => {
   const callers = new Set([...s.matchAll(new RegExp(`(?<![A-Za-z0-9_$])(${ID})\\(this\\.output,this\\.leftTempFileProvider,this\\.rightTempFileProvider,`, "g"))].map((m) => m[1]));
@@ -628,7 +628,13 @@ const gOk = !!g && !!gTitle && !!gNs && !!gTok
   && gPro.includes(`${g.lprov}.createFile(${g.opath},`);
 const gFrom = gOk ? g.whole : null;
 const gTo = gFrom === null ? null : (() => {
-  const { lprov, opath, edits } = g;
+  const { lprov, opath } = g;
+  // Everything below works in LF: the card's old/new strings come with \n, so on a CRLF file
+  // every indexOf missed, the gate refused every edit and each click fell back to the
+  // in-panel diff. $xE = the edits in LF; $xW puts CRLF back into the temp docs handed to
+  // createFile, so both panes have the file's line endings. Upstream's apply already
+  // converts CRLF to LF itself, so on LF input it simply applies.
+  const edits = "$xE";
   const tok = gTok;
   const title = gTitle[1], ns = gNs[1];
   // Everything below works on $L, the file AS IT IS ON DISK, not on upstream's left content.
@@ -641,7 +647,10 @@ const gTo = gFrom === null ? null : (() => {
   // The right pane stays Uri.file: opening an editor on it makes VS Code reload a clean,
   // stale model from disk, so both panes agree. A read failure keeps upstream's content.
   const lcontent = "$L";
-  const base = `let $L=${gLc};` + (gFs ? `try{$L=${gFs[1]}.readFileSync(${opath},"utf8")}catch{}` : "");
+  const base = `let $L=${gLc};` + (gFs ? `try{$L=${gFs[1]}.readFileSync(${opath},"utf8")}catch{}` : "")
+    + `let $xCr=typeof $L=="string"&&$L.includes("\\r\\n");if($xCr)$L=$L.replace(/\\r\\n/g,"\\n");`
+    + `let $xW=($t)=>$xCr?$t.replace(/\\n/g,"\\r\\n"):$t,$xN=($t)=>typeof $t=="string"?$t.replace(/\\r\\n/g,"\\n"):$t;`
+    + `let $xE=${g.edits}.map(($x)=>({...$x,oldString:$xN($x.oldString),newString:$xN($x.newString)}));`;
   // $b = the reconstructed before-content; left pane = a temp doc keyed on the real path
   // (so it keeps the extension, hence the highlighting), right pane = the file itself.
   // Then put the cursor on the first line that differs, so a 2000-line file does not open
@@ -687,7 +696,7 @@ const gTo = gFrom === null ? null : (() => {
     + `let $r=[...${edits}].reverse().map(($x)=>({oldString:$x.newString,newString:$x.oldString,replaceAll:$x.replaceAll})),$b=null;`
     + `try{$b=${gApply}(${lcontent},$r)}catch{}`
     + `if($b!==null&&$b!==${lcontent}){let $ok=!1;try{$ok=${gApply}($b,${edits})===${lcontent}}catch{}`
-    + `if($ok){let $lu=${lprov}.createFile(${opath},$b).uri,$ru=${ns}.Uri.file(${opath});`
+    + `if($ok){let $lu=${lprov}.createFile(${opath},$xW($b)).uri,$ru=${ns}.Uri.file(${opath});`
     + `await ${ns}.commands.executeCommand("vscode.diff",$lu,$ru,${title}+" (before ↔ current)",{preview:!1});`
     + reveal("$b", lcontent, "$ru")
     + `return}}}`
@@ -708,7 +717,7 @@ const gTo = gFrom === null ? null : (() => {
     + `if(!$cv){$own=!0;break}}`
     + `if(!$own){$pd=!1;break}}`
     + `if($pd){let $fw=null;try{$fw=${gApply}(${lcontent},${edits})}catch{}`
-    + `if($fw!==null&&$fw!==${lcontent}){let $lu=${ns}.Uri.file(${opath}),$pu=${lprov}.createFile(${opath},$fw).uri;`
+    + `if($fw!==null&&$fw!==${lcontent}){let $lu=${ns}.Uri.file(${opath}),$pu=${lprov}.createFile(${opath},$xW($fw)).uri;`
     + `await ${ns}.commands.executeCommand("vscode.diff",$lu,$pu,${title}+" (current ↔ proposed)",{preview:!1});`
     + reveal(lcontent, "$fw", "$pu")
     + `return}}}`
@@ -823,7 +832,7 @@ for d in "${dirs[@]}"; do
        && grep -qF 'expanded-message-unstick' "$css" 2>/dev/null \
        && { [ ! -f "$host" ] || grep -qF '$z=$q.lastIndexOf(".")' "$host" 2>/dev/null; } \
        && { [ ! -f "$host" ] || grep -qF 'if($n===1){$at=$doc.offsetAt(new' "$host" 2>/dev/null; } \
-       && { [ ! -f "$host" ] || grep -qF 'claude-ext-repatch:applied-edit/7' "$host" 2>/dev/null; }; then
+       && { [ ! -f "$host" ] || grep -qF 'claude-ext-repatch:applied-edit/8' "$host" 2>/dev/null; }; then
       continue  # not `exit`: the other kept build may still need patching
     fi
   fi
@@ -851,7 +860,10 @@ for d in "${dirs[@]}"; do
     echo "  -> leaving webview JS PRISTINE (JS patch aborted)"
     pristine_broken "$js" || true
     cp "$js.orig"  "$js"
-  elif ! node --check "$js" 2>/dev/null; then
+  # By path the format comes from package.json, which has no "type":"module", and Node < 22
+  # does not detect ES-module syntax: since 2.1.332 the webview JS failed here even pristine,
+  # and B/C/H were rolled back on every run. Same fallback as pristine_broken.
+  elif ! node --check "$js" 2>/dev/null && ! node --check --input-type=module < "$js" 2>/dev/null; then
     cp "$js.orig"  "$js"
     echo "  syntax: FAILED -> rolled back the webview JS to pristine"
     pristine_broken "$js" || true
@@ -871,7 +883,7 @@ for d in "${dirs[@]}"; do
       echo "  -> leaving host bundle PRISTINE (HOST patch aborted)"
       pristine_broken "$host" || true
       cp "$host.orig" "$host"
-    elif ! node --check "$host" 2>/dev/null; then
+    elif ! node --check "$host" 2>/dev/null && ! node --check --input-type=module < "$host" 2>/dev/null; then
       cp "$host.orig" "$host"
       echo "  host syntax: FAILED -> rolled back extension.js to pristine"
       pristine_broken "$host" || true
