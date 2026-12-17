@@ -243,7 +243,7 @@ const openDiffCall = (() => {
   const [iOrig, iNew, iEdits, iToken] = idx;
   args[iOrig] = "$a"; args[iNew] = "$a"; args[iEdits] = "$b";
   if (iMulti !== null) args[iMulti] = "!1";
-  args[iToken] = '"claude-ext-repatch:applied-edit/8"';
+  args[iToken] = '"claude-ext-repatch:applied-edit/10"';
   return `$c.openDiff(${args.join(",")})`;
 })();
 
@@ -554,16 +554,19 @@ const eN = eFrom === null ? 0 : s.split(eFrom).length - 1;
 // TOKEN)` further down, and must be a parameter. Matching the prologue VERBATIM broke on 2.1.318,
 // which only reshuffled it, so what G needs from the prologue is found by its source-level
 // literals ("diff from", .Uri.file, .getText(), "leftTempFileProvider.createFile").
-// The tail is the statement that applies the edits (G is injected right before it). Three shapes:
+// The tail is the statement that applies the edits (G is injected right before it). Four shapes:
 // `let S=apply(base,edits),` (old), `let S,b=o,C;try{S=apply(base,edits)}` (2.1.325, upstream then
-// catches the miss itself and falls back to a diff of the edited text only), and
-// `let S,b=R;try{if(S=notRead&&x?joinNew(edits):apply(base,edits),...` (2.1.336).
+// catches the miss itself and falls back to a diff of the edited text only),
+// `let S,b=R;try{if(S=notRead&&x?joinNew(edits):apply(base,edits),...` (2.1.336), and
+// `let S,b=R;try{let x=...await f(...):"";if(S=notRead&&y?joinNew(edits):apply(base,edits,x),...`
+// (2.1.351: a one-statement read before the apply, and an optional third argument that defaults
+// to "" — G calls apply with two arguments, so its behaviour is unchanged).
 // The token is the contract between B1 (webview) and G (host), so it carries a REVISION:
 // bump it on every change to either side's logic. It is also what --if-needed greps for, so
 // bumping it is what makes an install patched by an older revision of this script look
 // unpatched and get redone. Without that, a changed injection silently never reaches a
 // machine that only ever runs --if-needed from its login hook.
-const MARK = "claude-ext-repatch:applied-edit/8";
+const MARK = "claude-ext-repatch:applied-edit/10";
 const reEsc = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, (c) => "\\" + c);
 const g = (() => {
   const callers = new Set([...s.matchAll(new RegExp(`(?<![A-Za-z0-9_$])(${ID})\\(this\\.output,this\\.leftTempFileProvider,this\\.rightTempFileProvider,`, "g"))].map((m) => m[1]));
@@ -590,7 +593,7 @@ const g = (() => {
   const bodyStart = i + 2;
   const win = s.slice(bodyStart, bodyStart + 6000).split("async function ")[0];
   const E = reEsc(params[5]);
-  const t = win.match(new RegExp(`let (${ID})(?:=|,[^;{}]*;try\\{(?:if\\()?\\1=(?:${ID}&&${ID}\\?${ID}\\(${E}\\):)?)(${ID})\\((${ID}),${E}\\)`));
+  const t = win.match(new RegExp(`let (${ID})(?:=|,[^;{}]*;try\\{(?:let ${ID}=[^;{}]*;)?(?:if\\()?\\1=(?:${ID}&&${ID}\\?${ID}\\(${E}\\):)?)(${ID})\\((${ID}),${E}(?:,${ID})?\\)`));
   if (!t) return null;
   return {
     fn, params, index: head,
@@ -832,7 +835,7 @@ for d in "${dirs[@]}"; do
        && grep -qF 'expanded-message-unstick' "$css" 2>/dev/null \
        && { [ ! -f "$host" ] || grep -qF '$z=$q.lastIndexOf(".")' "$host" 2>/dev/null; } \
        && { [ ! -f "$host" ] || grep -qF 'if($n===1){$at=$doc.offsetAt(new' "$host" 2>/dev/null; } \
-       && { [ ! -f "$host" ] || grep -qF 'claude-ext-repatch:applied-edit/8' "$host" 2>/dev/null; }; then
+       && { [ ! -f "$host" ] || grep -qF 'claude-ext-repatch:applied-edit/10' "$host" 2>/dev/null; }; then
       continue  # not `exit`: the other kept build may still need patching
     fi
   fi
